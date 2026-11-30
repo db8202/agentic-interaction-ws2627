@@ -1,67 +1,56 @@
+"""Anweisungen, Werkzeugbeschreibungen und Groq-Anbindung."""
 
-"""Groq-Anbindung und zentrale Anweisungen für unseren Kalender-Agenten."""
-
-import json
 import os
-import sys
 from pathlib import Path
 
 from dotenv import load_dotenv
 from openai import OpenAI
 
+
+# Der System-Prompt ist in beiden Bedingungen IDENTISCH.
+# CONDITION wird hier absichtlich nicht erwaehnt.
 SYSTEM_PROMPT = (
     "Du bist ein hilfreicher KI-Assistent. "
     "Beantworte allgemeine Fragen direkt ohne Werkzeug. "
+    "Fuer Kalenderfragen verwende get_calendar_day. "
     "Fuer Wetterfragen verwende get_weather, fuer Zugfragen get_train_connections. "
-    "Wenn eine Frage beides braucht, verwende beide Werkzeuge. "
+    "Wenn eine Frage Wetter und Zugverbindungen braucht, verwende beide Tools. "
     "Nutze die Kuerzel ulm und muenchen (auch fuer Munich/Muenchen). "
-    "Fehlt der Startort, lasse from_city weg: Das Tool liest context.json. "
+    "Fehlt bei Zugfragen der Startort, lasse from_city weg: Das Tool liest context.json. "
     "Nenne den angenommenen Startort in der Antwort. "
-    "Erfinde keine Temperaturen, Zuege oder Abfahrtszeiten. "
-    "status no_data bedeutet: keine Daten verfuegbar, nicht: es gibt keine Zuege. "
-    "Für Fragen zu Kalenderterminen verwende das Tool get_calendar_day. "
-    "Wenn mehrere Tage gefragt sind, rufe das Tool für jeden benötigten Tag auf. "
-    "Erfinde keine Termine und verwende keine ausgedachten Kalenderdaten. "
-    "Falls das Datum einer Kalenderfrage unklar ist, frage danach. "
-    "Bei status no_data liegen keine Kalenderdaten vor; das bedeutet nicht, "
-    "dass an diesem Tag sicher keine Termine existieren. "
-    "Wenn ein Tool fehlschlägt, berücksichtige die Fehlermeldung, "
-    "arbeite wenn möglich weiter und benenne fehlende Informationen. "
-    "Wenn alle nötigen Informationen vorliegen oder kein Tool erforderlich ist, "
-    "gib eine abschließende Antwort."
+    "Erfinde keine Termine, Wetterwerte, Zuege oder Abfahrtszeiten. "
+    "Bei status no_data liegen keine Daten vor; das beweist nicht, dass nichts stattfindet. "
+    "Wenn mehrere Kalendertage gefragt sind, rufe jeden benoetigten Tag ab. "
+    "Falls ein Datum unklar ist, frage danach. "
+    "Zum Anlegen eines Termins nutze create_appointment mit date, start, end und title. "
+    "Wenn ein Tool status denied meldet, fordere dieselbe abgelehnte Aktion nicht erneut an. "
+    "Benenne bei Tool-Fehlern fehlende Informationen und arbeite wenn moeglich weiter. "
+    "Wenn alle benoetigten Informationen vorliegen, gib eine abschliessende Antwort."
 )
 
 
-#    Werkzeugbeschreibung: Groq kennt den Namen und das Datumsargument.
-#    Die tatsächliche Python-Funktion wird erst in __main__.py ausgeführt.
+# Die Tool-Beschreibungen informieren Groq ueber erlaubte Funktionen.
+# Die tatsaechliche Ausfuehrung findet spaeter in __main__.py statt.
 TOOLS = [
     {
         "type": "function",
         "function": {
             "name": "get_calendar_day",
-            "description": "Liest die Kalendertermine eines Tages.",
+            "description": "Liest Kalendertermine eines Tages aus den Mock-Daten.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "date": {
-                        "type": "string",
-                        "description": "Datum im Format YYYY-MM-DD"
-                    }
+                    "date": {"type": "string", "description": "Datum YYYY-MM-DD"}
                 },
                 "required": ["date"]
             }
         }
-    }
-]
-
-
-# Zwei neue Tool-Beschreibungen fuer Uebung 4.
-TOOLS.extend([
+    },
     {
         "type": "function",
         "function": {
             "name": "get_weather",
-            "description": "Liest Wetterdaten fuer einen Ort und Tag (z.B. ulm, muenchen).",
+            "description": "Liest Wetterdaten fuer eine Stadt und einen Tag (z.B. ulm, muenchen).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -77,8 +66,9 @@ TOOLS.extend([
         "function": {
             "name": "get_train_connections",
             "description": (
-                "Liest Zugverbindungen zwischen Staedten. "
-                "Ohne Startort from_city weglassen: Kontext liefert den Wohnort."
+                "Liest Zugverbindungen zwischen zwei Staedten. "
+                "Wenn kein Startort genannt ist, from_city weglassen: "
+                "Der Wohnort kommt aus context.json."
             ),
             "parameters": {
                 "type": "object",
@@ -90,25 +80,37 @@ TOOLS.extend([
                 "required": ["to_city", "date"]
             }
         }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_appointment",
+            "description": "Erstellt einen lokalen Kalendertermin mit Datum, Beginn, Ende und Titel.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "date": {"type": "string", "description": "Datum YYYY-MM-DD"},
+                    "start": {"type": "string", "description": "Beginn HH:MM"},
+                    "end": {"type": "string", "description": "Ende HH:MM"},
+                    "title": {"type": "string", "description": "Termintitel"}
+                },
+                "required": ["date", "start", "end", "title"]
+            }
+        }
     }
-])
+]
 
 
 def request_model(messages):
-    """Sendet den bisherigen Nachrichtenverlauf an Groq und gibt die Antwort zurück."""
-
-    # Zugangsdaten laden. Bereits gesetzte Umgebungsvariablen haben Vorrang.
+    """Sendet einen Modellaufruf an Groq und liefert dessen Antwort zurueck."""
     project_dir = Path(__file__).resolve().parent.parent
     load_dotenv(project_dir / ".env", override=False)
-
     base_url = os.getenv("OPENAI_BASE_URL")
     api_key = os.getenv("OPENAI_API_KEY")
     model = os.getenv("MODEL")
     if not all([base_url, api_key, model]):
-        raise ValueError("Modellkonfiguration unvollständig.")
+        raise ValueError("Modellkonfiguration unvollstaendig.")
 
-
-    #Ein Modellschritt: Groq antwortet direkt ODER fordert Tools an.
     client = OpenAI(api_key=api_key, base_url=base_url, timeout=25.0, max_retries=1)
     return client.chat.completions.create(
         model=model,

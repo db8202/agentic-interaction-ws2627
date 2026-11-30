@@ -1,6 +1,6 @@
 .env
 .venv/
 logs/
-_pycache_/
+__pycache__/
 *.pyc
-.vs/
+var/
