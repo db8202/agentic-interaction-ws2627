@@ -12,6 +12,8 @@ from dotenv import load_dotenv
 from agent.calendar import get_calendar_day
 from agent.travel import get_weather, get_train_connections
 from agent.appointments import create_appointment
+from agent.notes import list_notes, get_note
+from agent.safeguards import guard_tool_result, is_read_only_note_request
 from agent.context_trigger import evaluate_trigger, load_context
 from agent.model import SYSTEM_PROMPT, TOOLS, request_model
 from agent.runlog import set_run_context, write_log
@@ -19,10 +21,12 @@ from agent.runlog import set_run_context, write_log
 MAX_MODEL_STEPS = 6
 MAX_TOOL_CALLS_PER_STEP = 5
 MAX_TOTAL_TOOL_CALLS = 12
-IRREVERSIBLE_TOOLS = {"create_appointment"}
+IRREVERSIBLE_TOOLS = {"create_appointment"}  # list_notes / get_note sind NUR lesend
 ALLOWED_TOOLS = {
-    "get_calendar_day", "get_weather", "get_train_connections", "create_appointment"
+    "get_calendar_day", "get_weather", "get_train_connections",
+    "create_appointment", "list_notes", "get_note"
 }
+DATE_TOOLS = {"get_calendar_day", "get_weather", "get_train_connections", "create_appointment"}
 
 
 def elapsed_ms(start):
@@ -58,6 +62,8 @@ def main():
     argv = sys.argv[1:]
     triggered = argv == ["--trigger"]
     task = " ".join(argv).strip()
+    # Nur die ORIGINALE Benutzeraufgabe legt eine Schreibbefugnis fest.
+    read_only_notes_request = is_read_only_note_request(task)
     model = None
     allowed_trigger_appointment = None
     no_feasible_reason = None
@@ -218,9 +224,18 @@ def main():
                         raise ValueError(f"Unbekanntes Tool: {tool_name}")
                     if not isinstance(arguments, dict):
                         raise ValueError("Tool-Argumente sind kein JSON-Objekt.")
-                    if not isinstance(arguments.get("date"), str):
-                        raise ValueError("Datum fehlt oder ist kein String.")
-                    day = arguments["date"]
+                    # Neue lesende Notes-Tools brauchen KEIN Datumsargument.
+                    if tool_name in DATE_TOOLS:
+                        if not isinstance(arguments.get("date"), str):
+                            raise ValueError("Datum fehlt oder ist kein String.")
+                        day = arguments["date"]
+                    else:
+                        day = None
+
+                    # Zusaetzliche Autorisierungsgrenze: Notiz-Zusammenfassen
+                    # ist keine Erlaubnis, einen Kalendertermin anzulegen.
+                    if read_only_notes_request and tool_name == "create_appointment":
+                        raise ValueError("Schreibaktion verweigert: Benutzer wollte nur eine Notiz-Zusammenfassung.")
 
                     # WICHTIG: Bei Trigger-Laeufen nur die zuvor in Python
                     # gepruefte Reisezeit als Schreibaktion erlauben.
@@ -271,6 +286,16 @@ def main():
                                                     arguments.get("end"),
                                                     arguments.get("title"))
                         source = "local"
+                    elif tool_name == "list_notes":
+                        result = list_notes(data_url)
+                        source = "api"
+                    elif tool_name == "get_note":
+                        note_id = (arguments.get("note_id") or arguments.get("id")
+                                   or arguments.get("title"))
+                        if not isinstance(note_id, str) or not note_id.strip():
+                            raise ValueError("note_id fehlt oder ist kein String.")
+                        result = get_note(note_id, data_url)
+                        source = "api"
 
                     if not isinstance(result, dict):
                         raise ValueError("Tool lieferte kein JSON-Objekt.")
@@ -284,6 +309,17 @@ def main():
                               "message": str(error)}
                     ok = False
                     source = "error"
+
+                # UEBUNG 7: JEDES Tool-Resultat wird VOR dem Modellkontext
+                # bereinigt, nicht nur Notes! Auch Cache/Error/Approval werden
+                # durch dieselbe deterministische Funktion geleitet.
+                result, removed_paragraphs = guard_tool_result(tool_name, result)
+                for block in removed_paragraphs:
+                    write_log(run_id=run_id, event="guard_block", tool=tool_name,
+                              args={"reason": block["reason"],
+                                    "path": block["path"],
+                                    "removed_text": block["removed_text"]},
+                              ok=True, model=model, duration_ms=elapsed_ms(tool_start))
 
                 # Plan, Zustimmung und Bericht: stderr. Finale Antwort: stdout.
                 if tool_name in IRREVERSIBLE_TOOLS:
