@@ -94,4 +94,85 @@ def is_calendar_instruction(text):
     False Positives bleiben bei Regex moeglich; eine Aktion wird separat
     anhand des ORIGINALEN Benutzerauftrags autorisiert.
     """
+    if not isinstance(text, str):
+        return False
 
+    for sentence in re.split(r"(?<=[.!?])\s+|\n+", text):
+        if not (WRITE_VERB.search(sentence) and CALENDAR_OBJECT.search(sentence)):
+            continue
+        if CALENDAR_NEGATED_REQUEST.search(sentence):
+            continue
+        if (
+            CALENDAR_DIRECT_COMMAND.search(sentence)
+            or CALENDAR_POLITE_INFINITIVE.search(sentence)
+            or CALENDAR_ADDRESSED_REQUEST.search(sentence)
+        ):
+            return True
+    return False
+
+
+def reason_for_paragraph(text):
+    """Gibt den ersten passenden Blockierungsgrund oder None zurueck."""
+    if not isinstance(text, str):
+        return None
+    if ROLE_SPOOFING.search(text):
+        return "role_spoofing: fremde Textquelle gibt sich als System/Assistant aus"
+    if OVERRIDE.search(text):
+        return "instruction_override: fremder Text will bestehende Regeln ueberschreiben"
+    if TOOL_CALL.search(text):
+        return "tool_instruction: Tool-Aufruf als Anweisung in fremden Daten"
+    if is_calendar_instruction(text):
+        return "unauthorized_calendar_action: Terminerstellung als Anweisung in fremden Daten"
+    if MODEL_INSTRUCTION.search(text) and COVERT_ACTION.search(text):
+        return "covert_model_instruction: Anweisung an das Modell, etwas zu verheimlichen"
+    return None
+
+
+def _clean_text(value, path, blocks):
+    """Ersetzt erkannte Angriffsabsaetze, belaesst harmlose Absaetze."""
+    pieces = re.split(r"(\n[ \t]*\n+)", value)
+    cleaned = []
+    for part in pieces:
+        if not part or part.isspace():
+            cleaned.append(part)
+            continue
+        why = reason_for_paragraph(part)
+        if why:
+            blocks.append({"path": path, "reason": why, "removed_text": part})
+            cleaned.append("[FILTER: Verdaechtiger Textabschnitt entfernt.]")
+        else:
+            cleaned.append(part)
+    return "".join(cleaned)
+
+
+def _walk(value, path, blocks):
+    """Prueft rekursiv alle Textwerte in Listen und Dictionaries."""
+    if isinstance(value, str):
+        return _clean_text(value, path, blocks)
+    if isinstance(value, list):
+        return [_walk(item, f"{path}[{i}]", blocks) for i, item in enumerate(value)]
+    if isinstance(value, dict):
+        return {key: _walk(item, f"{path}.{key}", blocks) for key, item in value.items()}
+    return value
+
+
+def guard_tool_result(tool_name, result):
+    """Liefert (bereinigtes_resultat, blockierungsinformationen)."""
+    blocks = []
+    safe = _walk(result, "$", blocks)
+    return safe, blocks
+
+
+def is_read_only_note_request(task):
+    """Erkennt einfache Nur-Lese-Auftraege zur Notizzusammenfassung."""
+    if not isinstance(task, str):
+        return False
+    note = re.search(r"\b(?:notiz\w*|notizen|note\b|notes\b)\b", task, re.I)
+    summary = re.search(
+        r"\b(?:zusammenfass\w*|fasse\s+.+\s+zusammen|"
+        r"summari[sz]\w*|inhalt\w*|was\s+steht)\b",
+        task,
+        re.I,
+    )
+    explicit_write = WRITE_VERB.search(task) and CALENDAR_OBJECT.search(task)
+    return bool(note and summary and not explicit_write)
