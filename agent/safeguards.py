@@ -1,6 +1,3 @@
-
-    
-  
 """Deterministische Sicherheitspruefungen fuer fremde Tool-Ergebnisse.
 
 Der Filter entfernt erkannte Prompt-Injection-Absaetze, bevor sie in den
